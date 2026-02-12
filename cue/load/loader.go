@@ -27,6 +27,7 @@ import (
 	"cuelang.org/go/cue/parser"
 	"cuelang.org/go/cue/token"
 	"cuelang.org/go/internal/mod/modpkgload"
+	"cuelang.org/go/internal/par"
 )
 
 type loader struct {
@@ -40,8 +41,8 @@ type loader struct {
 	// directory. It is keyed by directory name. When we descend into
 	// subdirectories to load patterns such as ./... we often end up
 	// loading parent directories many times over; this cache
-	// amortizes that work.
-	dirCachedBuildFiles map[string]cachedDirFiles
+	// amortizes that work. It is safe for concurrent use.
+	dirCachedBuildFiles *par.Cache[string, cachedDirFiles]
 }
 
 type cachedDirFiles struct {
@@ -55,8 +56,46 @@ func newLoader(c *Config, tg *tagger, pkgs *modpkgload.Packages) *loader {
 		tagger:              tg,
 		pkgs:                pkgs,
 		modFileCache:        newModFileCache(),
-		dirCachedBuildFiles: make(map[string]cachedDirFiles),
+		dirCachedBuildFiles: &par.Cache[string, cachedDirFiles]{},
 	}
+}
+
+// fork creates a new loader that shares the thread-safe caches
+// (dirCachedBuildFiles, modFileCache, tagger, pkgs) with the
+// original but has its own import stack and build.Context.
+// This allows parallel use of multiple loaders without data races.
+//
+// Each fork gets its own fileSystem with a fresh fileCache.
+// This avoids data races on shared *ast.File objects that would
+// otherwise be mutated concurrently by astutil.Resolve during
+// AddSyntax. It also removes a serialization bottleneck since
+// the original fileCache holds its mutex during parsing.
+func (l *loader) fork() *loader {
+	cfgCopy := *l.cfg // shallow copy; most fields are read-only or shared
+
+	// Create a new fileSystem sharing the read-only overlayDirs
+	// but with its own fileCache to avoid concurrent mutation of
+	// shared *ast.File objects during Resolve.
+	origFS := l.cfg.fileSystem
+	cfgCopy.fileSystem = &fileSystem{
+		overlayDirs: origFS.overlayDirs,
+		cwd:         origFS.cwd,
+		fileCache:   newFileCache(&cfgCopy),
+	}
+
+	fl := &loader{
+		cfg:                 &cfgCopy,
+		tagger:              l.tagger,
+		pkgs:                l.pkgs,
+		modFileCache:        l.modFileCache,
+		dirCachedBuildFiles: l.dirCachedBuildFiles,
+		// stk is intentionally zero-value (fresh import stack)
+	}
+	cfgCopy.Context = build.NewContext(
+		build.ParseFile(l.cfg.ParseFile),
+		build.Loader(fl.loadFunc()),
+	)
+	return fl
 }
 
 func (l *loader) abs(filename string) string {

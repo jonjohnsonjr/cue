@@ -143,11 +143,9 @@ func (l *loader) importPkg(pos token.Pos, p *build.Instance) []*build.Instance {
 	for _, d := range dirs {
 		dir := filepath.Clean(d[1])
 		for {
-			sd, ok := l.dirCachedBuildFiles[dir]
-			if !ok {
-				sd = l.scanDir(dir)
-				l.dirCachedBuildFiles[dir] = sd
-			}
+			sd := l.dirCachedBuildFiles.Do(dir, func() cachedDirFiles {
+				return l.scanDir(dir)
+			})
 			if err := sd.err; err != nil {
 				if errors.Is(err, fs.ErrNotExist) {
 					break

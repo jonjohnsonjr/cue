@@ -19,7 +19,9 @@ import (
 	"io/fs"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 
 	"cuelang.org/go/cue/ast"
 	"cuelang.org/go/cue/build"
@@ -164,6 +166,9 @@ func (l *loader) matchPackagesInFS(pattern, pkgName string) *match {
 
 	pkgDir := filepath.Join(root, modDir)
 
+	// Phase 1: Collect directories to process.
+	var dirs []string
+
 	_ = c.fileSystem.walk(root, func(path string, entry fs.DirEntry, err errors.Error) errors.Error {
 		if err != nil || !entry.IsDir() {
 			return nil
@@ -188,11 +193,6 @@ func (l *loader) matchPackagesInFS(pattern, pkgName string) *match {
 			}
 		}
 
-		// name := prefix + filepath.ToSlash(path)
-		// if !match(name) {
-		// 	return nil
-		// }
-
 		// We keep the directory if we can import it, or if we can't import it
 		// due to invalid CUE source files. This means that directories
 		// containing parse errors will be built (and fail) instead of being
@@ -204,26 +204,58 @@ func (l *loader) matchPackagesInFS(pattern, pkgName string) *match {
 			panic(err2) // Should never happen because c.Dir is absolute.
 		}
 		relPath = "./" + filepath.ToSlash(relPath)
-		// TODO: consider not doing these checks here.
-		inst := l.newRelInstance(token.NoPos, relPath, pkgName)
-		pkgs := l.importPkg(token.NoPos, inst)
-		for _, p := range pkgs {
-			if err := p.Err; err != nil && (p == nil || len(p.InvalidFiles) == 0) {
-				switch err.(type) {
-				case *NoFilesError:
-					if c.DataFiles && len(p.OrphanedFiles) > 0 {
-						break
-					}
-					return nil
-				default:
-					m.Err = errors.Append(m.Err, err)
-				}
-			}
-		}
-
-		m.Pkgs = append(m.Pkgs, pkgs...)
+		dirs = append(dirs, relPath)
 		return nil
 	})
+
+	// Phase 2: Process directories in parallel.
+	// Each goroutine gets its own forked loader with a fresh import stack
+	// and build.Context, sharing thread-safe caches for filesystem I/O.
+	type dirResult struct {
+		pkgs []*build.Instance
+		err  errors.Error
+	}
+	results := make([]dirResult, len(dirs))
+	sem := make(chan struct{}, runtime.GOMAXPROCS(0))
+	var wg sync.WaitGroup
+
+	for i, relPath := range dirs {
+		wg.Add(1)
+		go func(i int, relPath string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			fl := l.fork()
+			inst := fl.newRelInstance(token.NoPos, relPath, pkgName)
+			pkgs := fl.importPkg(token.NoPos, inst)
+
+			var pkgResult []*build.Instance
+			var errResult errors.Error
+			for _, p := range pkgs {
+				if err := p.Err; err != nil && (p == nil || len(p.InvalidFiles) == 0) {
+					switch err.(type) {
+					case *NoFilesError:
+						if c.DataFiles && len(p.OrphanedFiles) > 0 {
+							break
+						}
+						continue
+					default:
+						errResult = errors.Append(errResult, err)
+					}
+				}
+				pkgResult = append(pkgResult, p)
+			}
+			results[i] = dirResult{pkgs: pkgResult, err: errResult}
+		}(i, relPath)
+	}
+	wg.Wait()
+
+	// Collect results in directory order.
+	for _, r := range results {
+		m.Err = errors.Append(m.Err, r.err)
+		m.Pkgs = append(m.Pkgs, r.pkgs...)
+	}
 	return m
 }
 
