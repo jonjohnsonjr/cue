@@ -78,9 +78,10 @@ func (l *loader) fork() *loader {
 	// shared *ast.File objects during Resolve.
 	origFS := l.cfg.fileSystem
 	cfgCopy.fileSystem = &fileSystem{
-		overlayDirs: origFS.overlayDirs,
-		cwd:         origFS.cwd,
-		fileCache:   newFileCache(&cfgCopy),
+		overlayDirs:  origFS.overlayDirs,
+		cwd:          origFS.cwd,
+		fileCache:    newFileCache(&cfgCopy),
+		readDirCache: origFS.readDirCache,
 	}
 
 	fl := &loader{

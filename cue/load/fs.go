@@ -36,6 +36,7 @@ import (
 	"cuelang.org/go/cue/parser"
 	"cuelang.org/go/cue/token"
 	"cuelang.org/go/internal/encoding"
+	"cuelang.org/go/internal/par"
 	"cuelang.org/go/mod/module"
 )
 
@@ -59,11 +60,17 @@ func (f *overlayFile) ModTime() time.Time { return f.modtime }
 func (f *overlayFile) IsDir() bool        { return f.isDir }
 func (f *overlayFile) Sys() interface{}   { return nil }
 
+type cachedReadDir struct {
+	entries []iofs.DirEntry
+	err     errors.Error
+}
+
 // A fileSystem specifies the supporting context for a build.
 type fileSystem struct {
-	overlayDirs map[string]map[string]*overlayFile
-	cwd         string
-	fileCache   *fileCache
+	overlayDirs  map[string]map[string]*overlayFile
+	cwd          string
+	fileCache    *fileCache
+	readDirCache *par.Cache[string, cachedReadDir]
 }
 
 func (fs *fileSystem) getDir(dir string, create bool) map[string]*overlayFile {
@@ -98,8 +105,9 @@ func (fs *fileSystem) ioFS(root string, languageVersion string) iofs.FS {
 
 func newFileSystem(cfg *Config) (*fileSystem, error) {
 	fs := &fileSystem{
-		cwd:         cfg.Dir,
-		overlayDirs: map[string]map[string]*overlayFile{},
+		cwd:          cfg.Dir,
+		overlayDirs:  map[string]map[string]*overlayFile{},
+		readDirCache: &par.Cache[string, cachedReadDir]{},
 	}
 
 	// Organize overlay
@@ -151,32 +159,35 @@ func (fs *fileSystem) makeAbs(path string) string {
 
 func (fs *fileSystem) readDir(path string) ([]iofs.DirEntry, errors.Error) {
 	path = fs.makeAbs(path)
-	m := fs.getDir(path, false)
-	items, err := os.ReadDir(path)
-	if err != nil {
-		if !os.IsNotExist(err) || m == nil {
-			return nil, errors.Wrapf(err, token.NoPos, "readDir")
+	result := fs.readDirCache.Do(path, func() cachedReadDir {
+		m := fs.getDir(path, false)
+		items, err := os.ReadDir(path)
+		if err != nil {
+			if !os.IsNotExist(err) || m == nil {
+				return cachedReadDir{err: errors.Wrapf(err, token.NoPos, "readDir")}
+			}
 		}
-	}
-	if m == nil {
-		return items, nil
-	}
-	done := map[string]bool{}
-	for i, fi := range items {
-		done[fi.Name()] = true
-		if o := m[fi.Name()]; o != nil {
-			items[i] = iofs.FileInfoToDirEntry(o)
+		if m == nil {
+			return cachedReadDir{entries: items}
 		}
-	}
-	for _, o := range m {
-		if !done[o.Name()] {
-			items = append(items, iofs.FileInfoToDirEntry(o))
+		done := map[string]bool{}
+		for i, fi := range items {
+			done[fi.Name()] = true
+			if o := m[fi.Name()]; o != nil {
+				items[i] = iofs.FileInfoToDirEntry(o)
+			}
 		}
-	}
-	slices.SortFunc(items, func(a, b iofs.DirEntry) int {
-		return cmp.Compare(a.Name(), b.Name())
+		for _, o := range m {
+			if !done[o.Name()] {
+				items = append(items, iofs.FileInfoToDirEntry(o))
+			}
+		}
+		slices.SortFunc(items, func(a, b iofs.DirEntry) int {
+			return cmp.Compare(a.Name(), b.Name())
+		})
+		return cachedReadDir{entries: items}
 	})
-	return items, nil
+	return result.entries, result.err
 }
 
 func (fs *fileSystem) getOverlay(path string) *overlayFile {
