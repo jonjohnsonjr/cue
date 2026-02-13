@@ -65,12 +65,18 @@ type cachedReadDir struct {
 	err     errors.Error
 }
 
+type cachedFileRead struct {
+	data []byte
+	err  error
+}
+
 // A fileSystem specifies the supporting context for a build.
 type fileSystem struct {
-	overlayDirs  map[string]map[string]*overlayFile
-	cwd          string
-	fileCache    *fileCache
-	readDirCache *par.Cache[string, cachedReadDir]
+	overlayDirs   map[string]map[string]*overlayFile
+	cwd           string
+	fileCache     *fileCache
+	readDirCache  *par.Cache[string, cachedReadDir]
+	readFileCache *par.Cache[string, cachedFileRead]
 }
 
 func (fs *fileSystem) getDir(dir string, create bool) map[string]*overlayFile {
@@ -105,9 +111,10 @@ func (fs *fileSystem) ioFS(root string, languageVersion string) iofs.FS {
 
 func newFileSystem(cfg *Config) (*fileSystem, error) {
 	fs := &fileSystem{
-		cwd:          cfg.Dir,
-		overlayDirs:  map[string]map[string]*overlayFile{},
-		readDirCache: &par.Cache[string, cachedReadDir]{},
+		cwd:           cfg.Dir,
+		overlayDirs:   map[string]map[string]*overlayFile{},
+		readDirCache:  &par.Cache[string, cachedReadDir]{},
+		readFileCache: &par.Cache[string, cachedFileRead]{},
 	}
 
 	// Organize overlay
@@ -220,6 +227,20 @@ func (fs *fileSystem) lstat(path string) (iofs.FileInfo, errors.Error) {
 		return nil, errors.Wrapf(err, token.NoPos, "stat")
 	}
 	return fi, nil
+}
+
+// readFileBytes returns the contents of the file at the given path,
+// using the overlay if present or reading from disk with caching.
+func (fs *fileSystem) readFileBytes(path string) ([]byte, error) {
+	path = fs.makeAbs(path)
+	if fi := fs.getOverlay(path); fi != nil {
+		return fi.contents, nil
+	}
+	result := fs.readFileCache.Do(path, func() cachedFileRead {
+		data, err := os.ReadFile(path)
+		return cachedFileRead{data, err}
+	})
+	return result.data, result.err
 }
 
 func (fs *fileSystem) openFile(path string) (io.ReadCloser, errors.Error) {
@@ -348,10 +369,11 @@ func (fs *ioFS) ReadFile(name string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if fi := fs.fs.getOverlay(fpath); fi != nil {
-		return bytes.Clone(fi.contents), nil
+	data, err := fs.fs.readFileBytes(fpath)
+	if err != nil {
+		return nil, err
 	}
-	return os.ReadFile(fpath)
+	return bytes.Clone(data), nil
 }
 
 var _ module.ReadCUEFS = (*ioFS)(nil)
@@ -381,22 +403,17 @@ func (fs *ioFS) ReadCUEFile(path string, cfg parser.Config) (*ast.File, error) {
 	if ok {
 		return entry.file, entry.err
 	}
-	var data []byte
-	if fi := fs.fs.getOverlay(fpath); fi != nil {
-		if fi.file != nil {
-			// No need for a cache if we've got the contents in *ast.File
-			// form already.
-			return fi.file, nil
-		}
-		data = fi.contents
-	} else {
-		data, err = os.ReadFile(fpath)
-		if err != nil {
-			cache.mu.Lock()
-			defer cache.mu.Unlock()
-			cache.entries[key] = fileCacheEntry{nil, err}
-			return nil, err
-		}
+	if fi := fs.fs.getOverlay(fpath); fi != nil && fi.file != nil {
+		// No need for a cache if we've got the contents in *ast.File
+		// form already.
+		return fi.file, nil
+	}
+	data, err := fs.fs.readFileBytes(fpath)
+	if err != nil {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		cache.entries[key] = fileCacheEntry{nil, err}
+		return nil, err
 	}
 	if fs.languageVersion != "" {
 		cfg = cfg.Apply(parser.Version(fs.languageVersion))
@@ -474,6 +491,20 @@ func (fs *fileSystem) getCUESyntax(bf *build.File, cfg parser.Config) (*ast.File
 		if syntax, ok := fs.fileCache.entries[key]; ok {
 			return syntax.file, syntax.err
 		}
+	}
+	// Ensure Source is populated so the decoder reads from cached
+	// bytes rather than opening the file from disk again.
+	if bf.Source == nil {
+		data, err := fs.readFileBytes(bf.Filename)
+		if err != nil {
+			if useCache {
+				fs.fileCache.entries[key] = fileCacheEntry{nil, err}
+			}
+			return nil, err
+		}
+		bfCopy := *bf
+		bfCopy.Source = data
+		bf = &bfCopy
 	}
 	encodingCfg := fs.fileCache.config
 	encodingCfg.ParserConfig = cfg
