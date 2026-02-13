@@ -25,7 +25,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"cuelang.org/go/cue"
@@ -70,13 +69,28 @@ type cachedFileRead struct {
 	err  error
 }
 
-// A fileSystem specifies the supporting context for a build.
-type fileSystem struct {
-	overlayDirs   map[string]map[string]*overlayFile
-	cwd           string
-	fileCache     *fileCache
+// A Cache shares filesystem read results across multiple [Instances] calls
+// to amortize filesystem I/O. Create one with [NewCache] and pass it via
+// [Config.Cache]. A Cache is safe for concurrent use.
+type Cache struct {
 	readDirCache  *par.Cache[string, cachedReadDir]
 	readFileCache *par.Cache[string, cachedFileRead]
+}
+
+// NewCache returns a new shared filesystem cache.
+func NewCache() *Cache {
+	return &Cache{
+		readDirCache:  &par.Cache[string, cachedReadDir]{},
+		readFileCache: &par.Cache[string, cachedFileRead]{},
+	}
+}
+
+// A fileSystem specifies the supporting context for a build.
+type fileSystem struct {
+	overlayDirs map[string]map[string]*overlayFile
+	cwd         string
+	fileCache   *fileCache
+	cache       *Cache
 }
 
 func (fs *fileSystem) getDir(dir string, create bool) map[string]*overlayFile {
@@ -110,11 +124,14 @@ func (fs *fileSystem) ioFS(root string, languageVersion string) iofs.FS {
 }
 
 func newFileSystem(cfg *Config) (*fileSystem, error) {
+	c := cfg.Cache
+	if c == nil {
+		c = NewCache()
+	}
 	fs := &fileSystem{
-		cwd:           cfg.Dir,
-		overlayDirs:   map[string]map[string]*overlayFile{},
-		readDirCache:  &par.Cache[string, cachedReadDir]{},
-		readFileCache: &par.Cache[string, cachedFileRead]{},
+		cwd:         cfg.Dir,
+		overlayDirs: map[string]map[string]*overlayFile{},
+		cache:       c,
 	}
 
 	// Organize overlay
@@ -166,35 +183,49 @@ func (fs *fileSystem) makeAbs(path string) string {
 
 func (fs *fileSystem) readDir(path string) ([]iofs.DirEntry, errors.Error) {
 	path = fs.makeAbs(path)
-	result := fs.readDirCache.Do(path, func() cachedReadDir {
-		m := fs.getDir(path, false)
+	m := fs.getDir(path, false)
+
+	// Use the shared cache for raw OS readDir results (no overlay).
+	result := fs.cache.readDirCache.Do(path, func() cachedReadDir {
 		items, err := os.ReadDir(path)
 		if err != nil {
-			if !os.IsNotExist(err) || m == nil {
-				return cachedReadDir{err: errors.Wrapf(err, token.NoPos, "readDir")}
-			}
+			return cachedReadDir{err: errors.Wrapf(err, token.NoPos, "readDir")}
 		}
-		if m == nil {
-			return cachedReadDir{entries: items}
-		}
-		done := map[string]bool{}
-		for i, fi := range items {
-			done[fi.Name()] = true
-			if o := m[fi.Name()]; o != nil {
-				items[i] = iofs.FileInfoToDirEntry(o)
-			}
-		}
-		for _, o := range m {
-			if !done[o.Name()] {
-				items = append(items, iofs.FileInfoToDirEntry(o))
-			}
-		}
-		slices.SortFunc(items, func(a, b iofs.DirEntry) int {
-			return cmp.Compare(a.Name(), b.Name())
-		})
 		return cachedReadDir{entries: items}
 	})
-	return result.entries, result.err
+
+	// If there are no overlay entries for this directory, return the
+	// cached OS result directly.
+	if m == nil {
+		if result.err != nil {
+			return nil, result.err
+		}
+		return result.entries, nil
+	}
+
+	// The directory doesn't exist on disk but does in the overlay — that's OK.
+	var items []iofs.DirEntry
+	if result.err == nil {
+		items = slices.Clone(result.entries)
+	}
+
+	// Merge overlay entries on top of the OS entries.
+	done := map[string]bool{}
+	for i, fi := range items {
+		done[fi.Name()] = true
+		if o := m[fi.Name()]; o != nil {
+			items[i] = iofs.FileInfoToDirEntry(o)
+		}
+	}
+	for _, o := range m {
+		if !done[o.Name()] {
+			items = append(items, iofs.FileInfoToDirEntry(o))
+		}
+	}
+	slices.SortFunc(items, func(a, b iofs.DirEntry) int {
+		return cmp.Compare(a.Name(), b.Name())
+	})
+	return items, nil
 }
 
 func (fs *fileSystem) getOverlay(path string) *overlayFile {
@@ -236,7 +267,7 @@ func (fs *fileSystem) readFileBytes(path string) ([]byte, error) {
 	if fi := fs.getOverlay(path); fi != nil {
 		return fi.contents, nil
 	}
-	result := fs.readFileCache.Do(path, func() cachedFileRead {
+	result := fs.cache.readFileCache.Do(path, func() cachedFileRead {
 		data, err := os.ReadFile(path)
 		return cachedFileRead{data, err}
 	})
@@ -395,25 +426,10 @@ func (fs *ioFS) ReadCUEFile(path string, cfg parser.Config) (*ast.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	key := fileCacheKey{cfg, fpath}
-	cache := fs.fs.fileCache
-	cache.mu.Lock()
-	entry, ok := cache.entries[key]
-	cache.mu.Unlock()
-	if ok {
-		return entry.file, entry.err
-	}
 	if fi := fs.fs.getOverlay(fpath); fi != nil && fi.file != nil {
 		// No need for a cache if we've got the contents in *ast.File
 		// form already.
 		return fi.file, nil
-	}
-	data, err := fs.fs.readFileBytes(fpath)
-	if err != nil {
-		cache.mu.Lock()
-		defer cache.mu.Unlock()
-		cache.entries[key] = fileCacheEntry{nil, err}
-		return nil, err
 	}
 	if fs.languageVersion != "" {
 		cfg = cfg.Apply(parser.Version(fs.languageVersion))
@@ -422,7 +438,6 @@ func (fs *ioFS) ReadCUEFile(path string, cfg parser.Config) (*ast.File, error) {
 		Filename: fpath,
 		Encoding: build.CUE,
 		//		Form:     build.Schema,
-		Source: data,
 	}, cfg)
 }
 
@@ -478,28 +493,27 @@ func (f *ioFSFile) ReadDir(n int) ([]iofs.DirEntry, error) {
 }
 
 func (fs *fileSystem) getCUESyntax(bf *build.File, cfg parser.Config) (*ast.File, error) {
-	fs.fileCache.mu.Lock()
-	defer fs.fileCache.mu.Unlock()
 	if bf.Encoding != build.CUE {
 		panic("getCUESyntax called with non-CUE file encoding")
 	}
-	key := fileCacheKey{cfg, bf.Filename}
 	// When it's a regular CUE file with no funny stuff going on, we
 	// check and update the syntax cache.
 	useCache := bf.Form == "" && bf.Interpretation == ""
 	if useCache {
-		if syntax, ok := fs.fileCache.entries[key]; ok {
-			return syntax.file, syntax.err
-		}
+		key := fileCacheKey{cfg, bf.Filename}
+		return fs.fileCache.entries.Do(key, func() (*ast.File, error) {
+			return fs.decodeCUEFile(bf, cfg)
+		})
 	}
+	return fs.decodeCUEFile(bf, cfg)
+}
+
+func (fs *fileSystem) decodeCUEFile(bf *build.File, cfg parser.Config) (*ast.File, error) {
 	// Ensure Source is populated so the decoder reads from cached
 	// bytes rather than opening the file from disk again.
 	if bf.Source == nil {
 		data, err := fs.readFileBytes(bf.Filename)
 		if err != nil {
-			if useCache {
-				fs.fileCache.entries[key] = fileCacheEntry{nil, err}
-			}
 			return nil, err
 		}
 		bfCopy := *bf
@@ -511,11 +525,7 @@ func (fs *fileSystem) getCUESyntax(bf *build.File, cfg parser.Config) (*ast.File
 	d := encoding.NewDecoder(fs.fileCache.ctx, bf, &encodingCfg)
 	defer d.Close()
 	// Note: CUE files can never have multiple file parts.
-	f, err := d.File(), d.Err()
-	if useCache {
-		fs.fileCache.entries[key] = fileCacheEntry{f, err}
-	}
-	return f, err
+	return d.File(), d.Err()
 }
 
 func newFileCache(c *Config) *fileCache {
@@ -525,8 +535,7 @@ func newFileCache(c *Config) *fileCache {
 			// always to pass a non-nil source when the file is "-".
 			ParseFile: c.ParseFile,
 		},
-		ctx:     cuecontext.New(),
-		entries: make(map[fileCacheKey]fileCacheEntry),
+		ctx: cuecontext.New(),
 	}
 }
 
@@ -534,21 +543,10 @@ func newFileCache(c *Config) *fileCache {
 type fileCache struct {
 	config  encoding.Config
 	ctx     *cue.Context
-	mu      sync.Mutex
-	entries map[fileCacheKey]fileCacheEntry
+	entries par.ErrCache[fileCacheKey, *ast.File]
 }
 
 type fileCacheKey struct {
 	cfg  parser.Config
 	path string
-}
-
-type fileCacheEntry struct {
-	// TODO cache directory information too.
-
-	// file caches the work involved when decoding a file into an *ast.File.
-	// This can happen multiple times for the same file, for example when it is present in
-	// multiple different build instances in the same directory hierarchy.
-	file *ast.File
-	err  error
 }

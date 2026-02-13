@@ -296,6 +296,11 @@ type Config struct {
 	// the corresponding build.File will be associated with the full buffer.
 	Stdin io.Reader
 
+	// Cache, if non-nil, shares filesystem read results across
+	// multiple [Instances] calls to amortize filesystem I/O.
+	// Create one with [NewCache].
+	Cache *Cache
+
 	// Registry is used to fetch CUE module dependencies.
 	//
 	// When nil, [modconfig.NewRegistry] will be used to create a

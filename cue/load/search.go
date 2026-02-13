@@ -26,6 +26,7 @@ import (
 	"cuelang.org/go/cue/ast"
 	"cuelang.org/go/cue/build"
 	"cuelang.org/go/cue/errors"
+	"cuelang.org/go/cue/parser"
 	"cuelang.org/go/cue/token"
 	"cuelang.org/go/internal/mod/modimports"
 	"cuelang.org/go/mod/module"
@@ -513,6 +514,73 @@ func appendExpandedUnqualifiedPackagePath(pkgPaths []resolvedPackageArg, origp s
 	return append(pkgPaths, resolvedPackageArg{origp, ip.String()}), nil
 }
 
+// dirFiles holds the CUE file names found in a single directory
+// during the directory walk phase.
+type dirFiles struct {
+	dir   string   // directory path relative to the FS root
+	files []string // base names of CUE files
+}
+
+// collectModuleCUEFiles walks the directory tree rooted at root,
+// collecting CUE file names grouped by directory. It replicates the
+// walk logic from modimports.yieldAllModFiles: skipping nested modules
+// (directories containing cue.mod), hidden files/directories (starting
+// with . or _), and non-CUE files.
+func collectModuleCUEFiles(fsys fs.FS, root string) []dirFiles {
+	var result []dirFiles
+	var walk func(dir string, topDir bool)
+	walk = func(dir string, topDir bool) {
+		entries, err := fs.ReadDir(fsys, dir)
+		if err != nil {
+			return
+		}
+		// Skip nested submodules.
+		if !topDir {
+			for _, entry := range entries {
+				if entry.Name() == "cue.mod" {
+					return
+				}
+			}
+		}
+		// Collect CUE files in this directory.
+		var cueFiles []string
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			if name == "" || name[0] == '.' || name[0] == '_' {
+				continue
+			}
+			if strings.HasSuffix(name, ".cue") {
+				cueFiles = append(cueFiles, name)
+			}
+		}
+		if len(cueFiles) > 0 {
+			result = append(result, dirFiles{dir: dir, files: cueFiles})
+		}
+		// Recurse into subdirectories.
+		for _, entry := range entries {
+			name := entry.Name()
+			if !entry.IsDir() {
+				continue
+			}
+			if name == "cue.mod" || name == "" || name[0] == '.' || name[0] == '_' {
+				continue
+			}
+			walk(path.Join(dir, name), false)
+		}
+	}
+	walk(root, true)
+	return result
+}
+
+// parsedFile holds the result of parsing a single CUE file for package name extraction.
+type parsedFile struct {
+	filePath string    // path relative to FS root
+	syntax   *ast.File // parsed file (ImportsOnly)
+}
+
 // appendExpandedWildcardPackagePath expands the given pattern into any packages that it matches
 // and appends the results to pkgPaths. It returns an error if the pattern matches nothing.
 //
@@ -558,57 +626,92 @@ func appendExpandedWildcardPackagePath(pkgPaths []resolvedPackageArg, pattern as
 		}
 	}
 
-	var prevFile modimports.ModuleFile
+	// Phase 1: Collect directories and CUE file names (sequential, cheap).
+	dirs := collectModuleCUEFiles(mainModRoot.FS, dir)
+
+	// Phase 2: Parse CUE files in parallel.
+	// Each directory's files are stored in a slice preserving order.
+	type fileResult struct {
+		filePath string
+		syntax   *ast.File
+	}
+	dirResults := make([][]fileResult, len(dirs))
+
+	sem := make(chan struct{}, runtime.GOMAXPROCS(0))
+	var wg sync.WaitGroup
+
+	for i, d := range dirs {
+		dirResults[i] = make([]fileResult, len(d.files))
+		for j, fname := range d.files {
+			wg.Add(1)
+			go func(i, j int, dir, fname string) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+
+				fpath := path.Join(dir, fname)
+				data, err := fs.ReadFile(mainModRoot.FS, fpath)
+				if err != nil {
+					return
+				}
+				syntax, _ := parser.ParseFile(fpath, data, parser.ImportsOnly)
+				if syntax != nil {
+					dirResults[i][j] = fileResult{filePath: fpath, syntax: syntax}
+				}
+			}(i, j, d.dir, fname)
+		}
+	}
+	wg.Wait()
+
+	// Phase 3: Assemble results in directory order.
+	var prevFilePath string
 	var prevImportPath ast.ImportPath
-	for f, err := range modimports.AllModuleFiles(mainModRoot.FS, dir) {
-		if err != nil {
-			break
-		}
-		if err := shouldBuildFile(f.Syntax, tg.tagIsSet); err != nil {
-			// Later build logic should pick up and report the same error.
-			continue
-		}
-		pkgName := f.Syntax.PackageName()
-		if !isSelected(pkgName) {
-			continue
-		}
-		if pkgName == "" {
-			pkgName = "_"
-		}
-		ip := ast.ImportPath{
-			Path:      path.Join(modIpath.Path, path.Dir(f.FilePath)),
-			Qualifier: pkgName,
-			Version:   modIpath.Version,
-		}
-		if modIpath.Path == "" {
-			// There's no module, so make sure that the path still looks like a relative import path.
-			if !strings.HasPrefix(ip.Path, "../") {
-				ip.Path = "./" + ip.Path
+	for _, files := range dirResults {
+		for _, f := range files {
+			if f.syntax == nil {
+				continue
 			}
-		}
-		if ip == prevImportPath {
-			// TODO(rog): this isn't sufficient for full deduplication: we can get an alternation of different
-			// package names within the same directory. We'll need to maintain a map.
-		}
-		if pkgQual == "" {
-			// Note: we can look at the previous item only rather than maintaining a map
-			// because modimports.AllModuleFiles guarantees that files in the same
-			// package are always adjacent.
-			if prevFile.FilePath != "" && prevImportPath.Path == ip.Path && ip.Qualifier != prevImportPath.Qualifier {
-				// A wildcard isn't currently allowed to match multiple packages
-				// in a single directory.
-				return nil, &MultiplePackageError{
-					Dir:      path.Dir(f.FilePath),
-					Packages: []string{prevImportPath.Qualifier, ip.Qualifier},
-					Files: []string{
-						path.Base(prevFile.FilePath),
-						path.Base(f.FilePath),
-					},
+			if err := shouldBuildFile(f.syntax, tg.tagIsSet); err != nil {
+				// Later build logic should pick up and report the same error.
+				continue
+			}
+			pkgName := f.syntax.PackageName()
+			if !isSelected(pkgName) {
+				continue
+			}
+			if pkgName == "" {
+				pkgName = "_"
+			}
+			ip := ast.ImportPath{
+				Path:      path.Join(modIpath.Path, path.Dir(f.filePath)),
+				Qualifier: pkgName,
+				Version:   modIpath.Version,
+			}
+			if modIpath.Path == "" {
+				// There's no module, so make sure that the path still looks like a relative import path.
+				if !strings.HasPrefix(ip.Path, "../") {
+					ip.Path = "./" + ip.Path
 				}
 			}
+			if pkgQual == "" {
+				// Note: we can look at the previous item only rather than maintaining a map
+				// because files within the same directory are always adjacent.
+				if prevFilePath != "" && prevImportPath.Path == ip.Path && ip.Qualifier != prevImportPath.Qualifier {
+					// A wildcard isn't currently allowed to match multiple packages
+					// in a single directory.
+					return nil, &MultiplePackageError{
+						Dir:      path.Dir(f.filePath),
+						Packages: []string{prevImportPath.Qualifier, ip.Qualifier},
+						Files: []string{
+							path.Base(prevFilePath),
+							path.Base(f.filePath),
+						},
+					}
+				}
+			}
+			pkgPaths = append(pkgPaths, resolvedPackageArg{ip.String(), ip.String()})
+			prevFilePath, prevImportPath = f.filePath, ip
 		}
-		pkgPaths = append(pkgPaths, resolvedPackageArg{ip.String(), ip.String()})
-		prevFile, prevImportPath = f, ip
 	}
 	return pkgPaths, nil
 }
